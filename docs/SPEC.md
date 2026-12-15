@@ -22,22 +22,66 @@ Hard principles:
 3. **All user-facing text is Persian**; slash commands stay ASCII.
 4. **No secrets in code or logs** — config comes from env/GitHub Secrets.
 
-## 2. Deployment (GitHub Actions)
+## 2. Execution Architecture
 
-Workflow: `.github/workflows/bot-runner.yml`
+Workflow: `.github/workflows/bot-runner.yml`. Its **name must stay
+`Bot Runner`** — the self-trigger contract matches on that exact name.
 
-- Triggers: `schedule` cron `10 */6 * * *` (≈ every 5 h 50 m of uptime —
-  a 350-minute run plus a 10-minute gap; GitHub cron cannot express
-  exactly 5 h 50 m) **and** `workflow_dispatch`.
-- `timeout-minutes: 350` (under GitHub's 6-hour job limit).
-- `concurrency: { group: bot-runner, cancel-in-progress: false }` — one
-  live run at a time; overlapping triggers queue instead of killing the
-  running bot.
+### Self-trigger chain
+
+```text
+ manual start                       fallback safety net
+ workflow_dispatch ──┐              schedule 0 */12 * * * ──┐
+                      ▼                                     ▼
+             ┌───────────────────────────────────────────────────┐
+             │  run: "Bot Runner"                                │
+             │  job cleanup (continue-on-error) ──► job bot      │
+             │  step "Run bot": timeout-minutes: 340             │
+             │  job cap: timeout-minutes: 350 (< 6 h GitHub)     │
+             └────────────────────────┬──────────────────────────┘
+                                      │ workflow_run:
+                                      │   workflows: ["Bot Runner"]
+                                      │   types: [completed]
+                                      │   branches: [main]
+                                      │   gap: ~30–60 s
+                                      ▼
+                             next run: "Bot Runner" ──► …
+```
+
+- Every **completed** run of `Bot Runner` on `main` — success, failure,
+  or step timeout alike — starts the next run **~30–60 s later**. The
+  chain is self-perpetuating: **~5 h 40 m of bot uptime** (the
+  340-minute step cap), then the ~30-60-second restart gap, repeating.
+- **Fallback cron** `0 */12 * * *` (every 12 h): a low-frequency safety
+  net for when the chain stops firing — e.g. `workflow_run` only
+  triggers once the workflow file exists on the default branch, or the
+  chain was disabled by hand. A fallback run re-enters the normal chain
+  on its own completion.
+- `workflow_dispatch` — manual start; used for the **first** run after
+  adding secrets (see README), and available any time for a restart.
+- `concurrency: { group: bot-runner, cancel-in-progress: true }` — one
+  live run at a time; a **newly** triggered run (manual or fallback)
+  cancels an in-flight one. The bot exits gracefully on SIGINT and the
+  next run resumes from the Redis offset. Chain-triggered runs never
+  overlap: each starts only after the previous one completed.
+- Timeouts: the bot **step** has `timeout-minutes: 340` — a 10-minute
+  buffer under the **job** cap of `timeout-minutes: 350` (itself under
+  GitHub's 6-hour job limit). The step is killed first, leaving the job
+  time to tear down and report before the chain re-triggers.
 - Two jobs, in order:
-  1. **cleanup** — `python scripts/cleanup.py` removes expired
-     lobby/setup entries from Redis;
-  2. **bot** (`needs: cleanup`) — `python -m src.main`, long polling.
+  1. **cleanup** (`continue-on-error: true`) — `python scripts/cleanup.py`
+     removes expired lobby/setup entries; a cleanup failure never
+     blocks the bot (it counts as success for `needs`).
+  2. **bot** (`needs: cleanup`, `permissions: { contents: read,
+     actions: read }`) — `python -m src.main`, long polling.
 - Production dependencies come from GitHub Secrets (§4).
+
+> ⚠️ **Phase 4 (timer recovery) is required before production.** The
+> chain restarts the process every ~5 h 40 m. Phase 0 only *logs* Redis
+> deadlines on startup; until Phase 4 resolves past `auction_end_ts`
+> values and schedules future ones (plus lobby/host-inactivity timers),
+> a restart in the middle of an auction would stall that round. Do not
+> run real games until Phase 4 lands.
 
 Stateless-run guarantees:
 
@@ -53,7 +97,7 @@ Stateless-run guarantees:
 ## 3. Repository layout
 
 ```
-.github/workflows/bot-runner.yml   # cron + dispatch runner (cleanup → bot)
+.github/workflows/bot-runner.yml   # self-trigger chain + fallback cron (cleanup → bot)
 docs/SPEC.md                      # this file
 docs/GAMEPLAY.md                  # scoring formulas (TBD sections marked)
 docs/MESSAGES.md                  # all Persian strings, single source of truth

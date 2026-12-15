@@ -24,10 +24,11 @@ webhook); all durable state lives in **Redis** (Upstash) and
    variables → Actions*, add `BOT_TOKEN`, `REDIS_URL`, `DATABASE_URL`
    (optional: `ADMIN_IDS` comma-separated, `LOG_LEVEL`).
 5. **Run** — push to `main`, open the **Actions** tab, enable the
-   *Auction Bot Runner* workflow, then use **Run workflow**
-   (`workflow_dispatch`) for the first run. Afterwards it restarts
-   itself roughly every 5 h 50 m (`timeout-minutes: 350`, never hits the
-   6-hour limit).
+   *Bot Runner* workflow, then trigger it **once manually** via
+   **Run workflow** (`workflow_dispatch`). From then on every run is
+   **automatic**: each completed run re-triggers the next one about
+   30–60 s later (~5 h 40 m of bot uptime per cycle), with a fallback
+   cron every 12 h in case the chain ever breaks.
 
 The workflow runs a **cleanup job first** (purges expired lobby/setup
 entries), then the bot (`python -m src.main`). The update offset is
@@ -67,7 +68,7 @@ boot → poll → SIGTERM shutdown smoke test.
 ## Layout
 
 ```
-.github/workflows/bot-runner.yml  # schedule + dispatch, cleanup → bot jobs
+.github/workflows/bot-runner.yml  # self-trigger chain + fallback cron (cleanup → bot)
 src/main.py                       # polling loop, recovery, graceful shutdown
 src/config.py                     # env / .env settings (pydantic-settings)
 src/bot/dispatcher.py             # aiogram dispatcher & handlers

@@ -1,33 +1,47 @@
-name: Auction Bot Runner
-
-# The bot runs as a long-polling process on GitHub Actions (GitHub cannot
-# receive inbound HTTP, so no webhook mode). All durable state lives in
-# Upstash Redis / PostgreSQL — each run is stateless and resumes from the
-# persisted update offset.
+# Workflow name MUST stay "Bot Runner": the workflow triggers itself via
+# workflow_run.workflows: ["Bot Runner"] (self-trigger chain).
 #
-# Schedule note: GitHub cron cannot express exactly 5h50m. Every 6 hours at
-# :10 leaves a 10-minute gap after the 350-minute timeout, so a run is
-# always ~5h50m long and never reaches GitHub's 6-hour job limit.
+# Chain: every completed run of this workflow (on main) starts the next
+# one ~30–60 s later, giving ~5 h 40 m bot uptime per cycle (340-minute
+# step cap inside a 350-minute job cap, well under GitHub's 6-hour limit).
+# The 12-hour cron is a fallback in case the chain breaks; see the
+# "Execution Architecture" section of docs/SPEC.md for the diagram.
+#
+# The bot runs in long-polling mode (GitHub cannot receive inbound HTTP).
+# All durable state lives in Upstash Redis / PostgreSQL — each run is
+# stateless and resumes from the persisted update offset.
+
+name: Bot Runner
 
 on:
-  schedule:
-    - cron: "10 */6 * * *"
+  workflow_run:
+    workflows: ["Bot Runner"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
+  schedule:
+    # Fallback only: restarts the chain at most twice a day if the
+    # workflow_run self-trigger ever stops firing.
+    - cron: "0 */12 * * *"
 
 permissions:
   contents: read
 
-# One bot run at a time; queued runs wait instead of cancelling the live one.
+# One live run at a time; a newly triggered run cancels an in-flight one
+# (the bot shuts down gracefully on SIGINT and resumes from the Redis
+# offset on the next run).
 concurrency:
   group: bot-runner
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
-  # Separate job that runs before the bot: purges expired lobby/setup
-  # entries so a fresh process never loads stale deadlines.
+  # Runs before the bot: purges expired lobby/setup entries so a fresh
+  # process never loads stale deadlines. The bot must run even if this
+  # fails — continue-on-error makes the job count as success for `needs`.
   cleanup:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,6 +62,9 @@ jobs:
 
   bot:
     needs: cleanup
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -59,6 +76,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Run bot (long polling)
+        # 10-minute buffer under the 350-minute job cap: the step is
+        # killed first, the job still has time to tear down cleanly and
+        # report, and the workflow_run chain re-triggers immediately.
+        timeout-minutes: 340
         run: python -m src.main
         env:
           PYTHONUNBUFFERED: "1"
