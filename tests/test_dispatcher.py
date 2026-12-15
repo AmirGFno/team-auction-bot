@@ -7,7 +7,8 @@ from src.bot.dispatcher import build_dispatcher
 
 def test_start_handler_is_registered():
     dp = build_dispatcher()
-    assert dp.resolve_used_update_types() == ["message"]
+    # Phase 1 adds callback_query (setup menu) alongside message
+    assert set(dp.resolve_used_update_types()) == {"message", "callback_query"}
 
 
 def test_dispatcher_accepts_fsm_storage(redis_client):
@@ -23,11 +24,8 @@ def test_build_dispatcher_is_reusable():
     dp1 = build_dispatcher()
     dp2 = build_dispatcher()
     assert dp1 is not dp2
-    assert (
-        dp1.resolve_used_update_types()
-        == dp2.resolve_used_update_types()
-        == ["message"]
-    )
+    assert dp1.resolve_used_update_types() == dp2.resolve_used_update_types()
+    assert set(dp1.resolve_used_update_types()) == {"message", "callback_query"}
 
 
 async def test_start_text_documented_in_messages_md():

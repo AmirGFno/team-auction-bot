@@ -25,27 +25,90 @@ Legend: ✅ implemented · 🧩 planned (phase in brackets) · ⏳ TBD wording.
 
 ---
 
-## Phase 1 🧩 — setup menu
+## Phase 1 ✅ — setup menu (`/startgame`)
+
+All numbers rendered with `fa()` (Persian digits); `game_id` stays ASCII
+so it can be copied.
+
+### Command replies
 
 | ID | Text |
 |----|------|
-| `NOT_HOST` | `فقط سازنده می‌تواند تنظیمات را تغییر دهد.` |
-| `SETUP_MENU_TITLE` | ⏳ (settings screen title) |
-| `SETTINGS_CAPACITY` | `ظرفیت بازیکنان` |
-| `SETTINGS_BUDGET` | `سرمایهٔ اولیه` |
-| `SETTINGS_TEAM_SIZE` | `تعداد اعضای تیم` |
-| `SETTINGS_ROUNDS` | `راندهای مزایده` |
-| `SETTINGS_MODE` | `حالت بازی` |
-| `SETTINGS_AUCTION_TYPE` | `نوع مزایده` |
-| `MODE_CLASSIC` | `کلاسیک` |
-| `MODE_SCENARIO` | `سناریو` |
-| `MODE_RANDOM` | `تصادفی` |
-| `AUCTION_OPEN` | `آزاد` |
-| `AUCTION_TURN` | `نوبتی` |
-| `CAPACITY_BELOW_JOINED` | ⏳ (reject lowering capacity below joined count) |
-| `ROUNDS_AUTO_RAISED` | ⏳ (notify auto-raise to players × team size) |
-| `HOST_INACTIVITY_CANCELLED` | ⏳ (setup auto-cancelled after 5 min) |
-| `NEED_2_MEMBERS` | ⏳ (group must have ≥ 2 members) |
+| `STARTGAME_CONFLICT` | `این گروه هم‌اکنون یک بازی فعال دارد. برای مشاهده: /game` |
+| `STARTGAME_TOO_SMALL` | `برای شروع بازی حداقل ۲ نفر در گروه لازم است.` |
+
+### `SETUP_MENU` — the group menu (built by `setup_menu_text()`)
+
+```
+🎮 بازی جدید در حال تنظیم...
+
+👑 سازنده: {full_name}
+🆔 کد بازی: {game_id}
+
+⚠️ فقط سازنده می‌تواند تنظیمات را تغییر دهد.
+⏳ اگر تا ۵ دقیقه فعالیتی انجام نشود، بازی خودکار لغو می‌شود.
+
+تنظیمات فعلی:
+👥 ظرفیت بازیکنان: {capacity}  (حداکثر مجاز: {group_member_count})
+💰 سرمایهٔ اولیه: {budget}
+👤 تعداد اعضای تیم: {team_size}
+🔄 راندهای مزایده: {rounds}
+🏆 حالت بازی: {mode_fa}
+🔨 نوع مزایده: {auction_type_fa}
+
+حداقل راند لازم: {capacity × team_size}
+```
+
+### Callback answers & message edits
+
+| ID | Text | Where |
+|----|------|-------|
+| `NOT_HOST` | `⛔ فقط سازندهٔ مسابقه می‌تواند تنظیمات را تغییر دهد.` | callback alert (`show_alert=True`) |
+| `NO_ACTIVE_GAME` | `بازی فعالی وجود ندارد.` | callback answer (no game for chat) |
+| `STALE_GAME` | `این بازی دیگر معتبر نیست.` | callback answer (stale/malformed `game_id`) |
+| `CAPACITY_BELOW_JOINED` | `ظرفیت نمی‌تواند از تعداد بازیکنان فعلی کمتر باشد.` | callback answer |
+| `CANCELLED_TEXT` | `❌ بازی لغو شد.` | message edit on `setup:cancel` (keyboard removed) |
+| `CONTINUE_PLACEHOLDER` | `⏳ انتقال به مرحلهٔ بعد... (Phase 2)` | message edit on `setup:continue` |
+| `SETUP_TIMEOUT_TEXT` | `⏰ مدت زمان تنظیم به پایان رسید. بازی لغو شد.` | message edit after 5 min inactivity |
+
+### Submenu titles
+
+| ID | Text |
+|----|------|
+| `CAPACITY_MENU_TITLE` | `👥 ظرفیت بازیکنان — یک عدد انتخاب کنید:` |
+| `BUDGET_MENU_TITLE` | `💰 سرمایهٔ اولیه — یک مبلغ انتخاب کنید:` |
+| `TEAM_SIZE_MENU_TITLE` | `👤 تعداد اعضای تیم — یک عدد انتخاب کنید:` |
+| `ROUNDS_MENU_TITLE` | `🔄 راندهای مزایده (حداقل: {min_rounds})` |
+| `MODE_MENU_TITLE` | `🏆 حالت بازی` |
+| `AUCTION_TYPE_MENU_TITLE` | `🔨 نوع مزایده` |
+
+### Button labels
+
+| Label | Callback data |
+|-------|---------------|
+| `👥 ظرفیت بازیکنان: {n}` | `setup:capacity` |
+| `💰 سرمایهٔ اولیه: {n}` | `setup:budget` |
+| `👤 اعضای تیم: {n}` | `setup:team_size` |
+| `🔄 راندهای مزایده: {n}` | `setup:rounds` |
+| `🏆 حالت بازی: {mode_fa}` | `setup:mode` |
+| `🔨 نوع مزایده: {type_fa}` | `setup:auction_type` |
+| `▶️ ادامه` | `setup:continue:{game_id}` |
+| `❌ لغو` | `setup:cancel:{game_id}` |
+| `بازگشت` (every submenu) | `setup:back` |
+| value buttons (`۲`…`۸`, presets, …) | `setup:{field}:{value}` |
+
+### Value labels (mode / auction type)
+
+| Key | Persian |
+|-----|---------|
+| `classic` | `کلاسیک` |
+| `scenario` | `سناریو` |
+| `random` | `تصادفی` |
+| `open` | `آزاد` |
+| `turn` | `نوبتی` |
+
+> Note: an **empty** inline keyboard is sent on cancel/timeout — omitting
+> `reply_markup` would leave the old buttons in place.
 
 ---
 

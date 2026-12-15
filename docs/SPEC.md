@@ -109,10 +109,14 @@ Stateless-run guarantees:
 docs/SPEC.md                      # this file
 docs/GAMEPLAY.md                  # scoring formulas (TBD sections marked)
 docs/MESSAGES.md                  # all Persian strings, single source of truth
-src/main.py                       # entry: polling loop, recovery, shutdown
+src/main.py                       # entry: polling, recovery, sweeps, shutdown
 src/config.py                     # pydantic-settings (env / .env)
 src/strings.py                    # Persian strings (mirrors MESSAGES.md)
-src/bot/dispatcher.py             # dispatcher + handlers
+src/bot/dispatcher.py             # dispatcher wiring
+src/bot/handlers/startgame.py     # /startgame + setup callbacks (Phase 1)
+src/bot/keyboards/setup.py        # setup-menu inline keyboards
+src/game/models.py                # Game schema + Redis serialization
+src/game/store.py                 # game/group-index CRUD
 src/db/redis.py                   # redis client, offset, idempotency, scans
 src/db/postgres.py                # async engine/session (archive in Phase 9)
 scripts/cleanup.py                # expired lobby/setup entry removal
@@ -156,22 +160,31 @@ via `.env.example`.
 |--------------------------|-------|--------------------------------------------|
 | `tg:update_offset`       | STRING| next getUpdates offset                     |
 | `tg:processed_updates`   | ZSET  | idempotency ledger, score=update_id, last 5 000 |
-| `game:active`            | SET   | ids of unfinished games                    |
-| `game:{game_id}`         | HASH  | one game record (fields grow per phase)    |
-| `user:game:{user_id}`    | STRING| the game a user is in (global uniqueness)  |
+| `group:{chat_id}:active_game` | STRING | game_id of the group's active game (claimed with SET NX on create) |
+| `game:{game_id}`         | HASH  | one game record (fields grow per phase; schema in `src/game/models.py`) |
+| `game:active`            | SET   | reserved auxiliary index — not written in Phase 1; `scripts/cleanup.py` maintains it for Phase 3+ |
+| `user:game:{user_id}`    | STRING| the game a user is in (global uniqueness; Phase 3) |
 | aiogram FSM keys         | —     | RedisStorage, TTL 7 200 s                  |
 
-Game-hash fields (Phase 0 conventions; later phases extend):
+Game-hash fields (Phase 1 — see `src/game/models.py` for the authoritative
+schema; later phases extend):
 
-- `phase` ∈ `setup | lobby | auction | finished`
-- `host_id`, `players` (JSON array, join order)
-- settings: `capacity`, `initial_budget`, `team_size`, `auction_rounds`,
-  `game_mode` (`classic|scenario|random`), `auction_type` (`open|turn`)
-- deadlines (unix seconds, absent = no timer):
-  `host_inactive_ts`, `lobby_end_ts`, `auction_end_ts`
+- `state` ∈ `configuring | lobby | auction | finished`
+  (Phase 1: `configuring`)
+- `host_id`, `chat_id`, `players` (JSON array, join order; empty in
+  Phase 1)
+- settings: `capacity`, `budget`, `team_size`, `rounds`,
+  `mode` (`classic|scenario|random`), `auction_type` (`open|turn`)
+- `group_member_count` (snapshot at `/startgame`),
+  `menu_message_id` (so timeouts can edit the menu), 
+  `last_activity_ts` (unix seconds — the 5-minute setup deadline)
+- Phase 4 adds `auction_end_ts` (unix seconds, absent = no timer)
 
-`scripts/cleanup.py` deletes `setup`/`lobby` games whose deadline has
-passed (and their bindings); `auction` deadlines belong to the bot.
+Inactivity ownership: **configuring**-state games are swept by the bot
+itself (startup recovery + a 60 s background loop in `src/main.py`);
+`scripts/cleanup.py` keeps its Phase 0 `phase`-based rules for the
+Phase 3+ lobby/setup entries it was built for; `auction` deadlines
+belong to the bot (Phase 4).
 
 ## 7. Update processing
 
@@ -204,8 +217,12 @@ network errors → log + 3 s backoff; `TelegramUnauthorizedError` → fatal
    host-inactivity deadlines).
 4. Ping PostgreSQL — warn + continue degraded if unreachable.
 5. Build Bot + Dispatcher (RedisStorage FSM).
-6. Install SIGINT/SIGTERM handlers → graceful stop.
-7. Poll with persisted offset.
+6. **Setup sweep:** cancel `configuring` games whose
+   `last_activity_ts + 300` has passed (delete record + group index,
+   edit the menu to the timeout text). A background loop repeats this
+   every 60 s while polling.
+7. Install SIGINT/SIGTERM handlers → graceful stop.
+8. Poll with persisted offset.
 
 ## 9. Shutdown sequence
 
@@ -218,13 +235,43 @@ PostgreSQL pool → exit 0.
 Full text lives in the design notes; phases implement it in order. Key
 invariants:
 
-### Setup (`/startgame`, Phase 1)
-- Group with no active game, ≥ 2 members; capacity ≤ member count.
-- Host-only menu; others: «فقط سازنده می‌تواند تنظیمات را تغییر دهد.»
-- Settings: capacity 2–8 (≤ members, ≥ joined), initial budget
-  (default 1000), team size ≥ 1, rounds ≥ players × team size (auto-
-  raise + notify if host sets lower), mode (classic/scenario/random),
-  auction type (open/turn). Host inactivity 5 min → auto-cancel.
+### Setup menu (`/startgame`, Phase 1 ✅)
+
+Preconditions, in order (reply in Persian, do not start on failure):
+
+1. `group:{chat_id}:active_game` exists → conflict message
+   («این گروه هم‌اکنون یک بازی فعال دارد…»).
+2. `get_chat_member_count < 2` → «برای شروع بازی حداقل ۲ نفر…».
+3. Otherwise create the game and post the setup menu.
+
+**Not checked here:** "user already in another game" — that belongs to
+`/join` (Phase 3); a host may run games in several groups.
+
+- Game id: 4-char base32 (e.g. `7F3A`); group index claimed with
+  SET NX so a concurrent `/startgame` loses cleanly.
+- Defaults: capacity `max(2, min(4, members))`, budget 1000, team size
+  3, rounds = capacity × team_size, mode `classic`, auction `open`.
+- The menu lives **in the group**; only the **host's** presses are
+  accepted — anyone else gets the `⛔ …` alert (no edit, no activity
+  refresh). Callbacks resolve the game by chat_id; `cancel`/`continue`
+  embed `game_id` so stale clicks can never hit a new game
+  (stale → «این بازی دیگر معتبر نیست.»).
+- Submenus edit the same message; every submenu has «بازگشت».
+  Presets only in Phase 1 (no free-text input).
+- Capacity: buttons 2..min(8, members), clamped on selection;
+  team-size/capacity changes **auto-raise** `rounds` to
+  capacity × team_size (host sees the new value on the menu).
+  Rounds submenu never offers below the minimum; crafted values clamp
+  up. Capacity below joined count is rejected (kept for Phase 3).
+- Mode `scenario`/`random` is only stored in Phase 1 — scenario
+  selection arrives in Phase 2/3.
+- `setup:cancel` deletes game + group index, edits to «❌ بازی لغو شد.»
+  and removes the keyboard (an **empty** markup — omitting it would
+  keep the buttons). `setup:continue` is a Phase 2 placeholder edit;
+  state stays `configuring`.
+- **Inactivity:** `last_activity_ts` refreshes on every host press; the
+  deadline is a Redis timestamp, swept by the bot at startup and every
+  60 s (never an asyncio task) → menu edited to the timeout text.
 
 ### Categories (Phase 2)
 - Two-level menu (Real People / Fictional → subcategories with counts),
@@ -281,7 +328,8 @@ invariants:
 - Respect Telegram flood limits (`retry_after`).
 - Graceful SIGTERM/SIGINT shutdown; structured logs, no secrets.
 - Tests: scoring, bid validation, timer recovery (+ Phase 0: offset
-  persistence, idempotency, cleanup, shutdown smoke).
+  persistence, idempotency, cleanup, shutdown smoke; Phase 1: setup
+  preconditions, host-only, clamping, auto-raise, cancel, sweeps).
 - `scripts/`: `cleanup.py` (Phase 0), `seed_characters.py`,
   `seed_scenarios.py`, `check_redis.py` (later phases).
 - aiogram pinned `<3.33` (see requirements.txt comment).
@@ -291,7 +339,7 @@ invariants:
 | Phase | Scope                                        |
 |-------|----------------------------------------------|
 | 0     | Skeleton, GH Actions, docs, offset/offset recovery stub ✅ |
-| 1     | `/startgame` + setup menu                     |
+| 1     | `/startgame` + setup menu ✅                  |
 | 2     | Category selection + characters.json loader  |
 | 3     | Lobby + scenario selection                   |
 | 4     | Open auction (reply bids, timers, recovery)  |

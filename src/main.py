@@ -31,6 +31,7 @@ from aiogram.fsm.storage.redis import RedisStorage
 from aiogram.types import Update
 
 from src.bot.dispatcher import build_dispatcher
+from src.bot.keyboards.setup import empty_keyboard
 from src.config import get_settings
 from src.db import postgres
 from src.db import redis as redis_store
@@ -42,6 +43,9 @@ from src.db.redis import (
     scan_auction_deadlines,
     was_update_processed,
 )
+from src.game import store as game_store
+from src.game.models import SETUP_INACTIVITY_SECONDS
+from src.strings import SETUP_TIMEOUT_TEXT
 
 log = logging.getLogger("auction_bot")
 
@@ -49,6 +53,8 @@ log = logging.getLogger("auction_bot")
 FSM_TTL_SECONDS = 7200
 #: Pause between network-error retries (s).
 NETWORK_RETRY_DELAY = 3
+#: How often the background sweeper checks setup inactivity (s).
+SETUP_SWEEP_INTERVAL = 60
 
 
 def setup_logging(level: str) -> None:
@@ -141,6 +147,50 @@ async def poll_updates(
     log.info("polling stopped (offset=%s)", offset)
 
 
+async def cleanup_expired_setup(bot: Bot, client: Redis) -> int:
+    """Resolve setup games whose 5-minute inactivity deadline passed.
+
+    Deadlines are unix timestamps in Redis (``last_activity_ts``), so this
+    is a pure "check and resolve": startup runs it once to catch up after
+    restarts, and a background task repeats it every SETUP_SWEEP_INTERVAL.
+    """
+    now = game_store.now_ts()
+    removed = 0
+    for game in await game_store.scan_configuring_games(client):
+        if game.last_activity_ts + SETUP_INACTIVITY_SECONDS > now:
+            continue  # host still active
+        await game_store.delete_game(client, game)
+        removed += 1
+        log.info("setup expired: game=%s chat=%s", game.game_id, game.chat_id)
+        if game.menu_message_id is not None:
+            try:
+                await bot.edit_message_text(
+                    chat_id=game.chat_id,
+                    message_id=game.menu_message_id,
+                    text=SETUP_TIMEOUT_TEXT,
+                    reply_markup=empty_keyboard(),
+                )
+            except Exception as exc:  # noqa: BLE001 — message deleted/bot kicked
+                log.debug("timeout edit failed: %s", type(exc).__name__)
+    return removed
+
+
+async def setup_sweep_loop(bot: Bot, client: Redis, stop: asyncio.Event) -> None:
+    """Background inactivity sweeper — checks timestamps, never sleeps on
+    a per-game timer, so restarts lose nothing (startup sweep catches up)."""
+    while not stop.is_set():
+        try:
+            await cleanup_expired_setup(bot, client)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("setup sweep failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=SETUP_SWEEP_INTERVAL)
+        except TimeoutError:
+            pass  # interval elapsed — sweep again
+
+
 async def run() -> None:
     settings = get_settings()
     setup_logging(settings.log_level)
@@ -158,6 +208,12 @@ async def run() -> None:
     storage = RedisStorage(client, state_ttl=FSM_TTL_SECONDS, data_ttl=FSM_TTL_SECONDS)
     dp = build_dispatcher(storage)
 
+    # Startup recovery: resolve setup games whose inactivity deadline
+    # passed while the process was down (timestamps live in Redis).
+    expired = await cleanup_expired_setup(bot, client)
+    if expired:
+        log.info("recovery: cancelled %d expired setup game(s)", expired)
+
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -165,6 +221,9 @@ async def run() -> None:
             loop.add_signal_handler(sig, stop.set)
 
     poll_task = asyncio.create_task(poll_updates(bot, dp, client, stop), name="polling")
+    sweep_task = asyncio.create_task(
+        setup_sweep_loop(bot, client, stop), name="setup-sweeper"
+    )
     stop_waiter = asyncio.create_task(stop.wait(), name="stop-waiter")
     try:
         with suppress(Exception):
@@ -179,10 +238,13 @@ async def run() -> None:
             log.info("shutdown signal received — stopping gracefully")
     finally:
         stop_waiter.cancel()
+        sweep_task.cancel()
         if not poll_task.done():
             poll_task.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await poll_task
+        with suppress(asyncio.CancelledError, Exception):
+            await sweep_task
         with suppress(Exception):
             await dp.emit_shutdown(bot)
         with suppress(Exception):

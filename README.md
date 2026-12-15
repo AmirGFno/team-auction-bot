@@ -61,8 +61,10 @@ pytest
 
 Covers: config parsing, Redis offset persistence & idempotency ledger
 (two consecutive runs = no duplicate handling), auction-deadline recovery
-scan, cleanup of expired entries, dispatcher wiring, and a full
-boot → poll → SIGTERM shutdown smoke test.
+scan, cleanup of expired entries, dispatcher wiring, a full
+boot → poll → SIGTERM shutdown smoke test, an end-to-end run against a
+fake Telegram API, and the Phase 1 setup flow (preconditions, host-only
+enforcement, clamping, auto-raised rounds, cancel, inactivity sweep).
 
 ## Troubleshooting
 
@@ -76,9 +78,13 @@ boot → poll → SIGTERM shutdown smoke test.
 
 ```
 .github/workflows/bot-runner.yml  # self-trigger chain, manual dispatch (cleanup → bot)
-src/main.py                       # polling loop, recovery, graceful shutdown
+src/main.py                       # polling loop, recovery, sweeps, graceful shutdown
 src/config.py                     # env / .env settings (pydantic-settings)
-src/bot/dispatcher.py             # aiogram dispatcher & handlers
+src/bot/dispatcher.py             # aiogram dispatcher wiring
+src/bot/handlers/startgame.py     # /startgame + setup callbacks (Phase 1)
+src/bot/keyboards/setup.py        # setup-menu inline keyboards
+src/game/models.py                # Game schema + Redis serialization
+src/game/store.py                 # game / group-index CRUD
 src/db/redis.py                   # offset, idempotency, deadline scans
 src/db/postgres.py                # async SQLAlchemy engine (archive: Phase 9)
 scripts/cleanup.py                # expired lobby/setup entry removal
@@ -87,6 +93,13 @@ tests/                            # pytest + pytest-asyncio + fakeredis
 
 ## Status
 
-Phase 0 complete (skeleton + GitHub Actions + docs + tests). Later
-phases: setup menu → categories → lobby → auctions → scoring → archive →
-hardening — see the roadmap in [docs/SPEC.md](docs/SPEC.md#13-roadmap).
+Phases 0–1 complete:
+
+- **Phase 0** — skeleton, GitHub Actions self-trigger chain, docs, tests.
+- **Phase 1** — `/startgame` setup menu: host-only settings with
+  submenus (capacity/budget/team size/rounds/mode/auction type), preset
+  buttons, auto-raised rounds, cancel, and the 5-minute inactivity sweep
+  (Redis timestamps, recovered at startup + every 60 s).
+
+Next: Phase 2 (character categories) — see the roadmap in
+[docs/SPEC.md](docs/SPEC.md#13-roadmap).
