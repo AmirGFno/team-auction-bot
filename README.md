@@ -24,10 +24,12 @@ webhook); all durable state lives in **Redis** (Upstash) and
    variables → Actions*, add `BOT_TOKEN`, `REDIS_URL`, `DATABASE_URL`
    (optional: `ADMIN_IDS` comma-separated, `LOG_LEVEL`).
 5. **Run** — push to `main`, open the **Actions** tab, enable the
-   *Bot Runner* workflow, then trigger it **once manually** via
-   **Run workflow** (`workflow_dispatch`). From then on every run is
-   **automatic**: each completed run re-triggers the next one about
-   1–3 min later (~5 h 40 m of bot uptime per cycle).
+   *Bot Runner* and *Bot Chain* workflows, then trigger *Bot Runner*
+   **once manually** via **Run workflow** (`workflow_dispatch`). From
+   then on every run is **automatic**: *Bot Chain* dispatches the next
+   run about 1–3 min after each completed run (~5 h 40 m of bot uptime
+   per cycle). Two files, because GitHub forbids a workflow from
+   listening to itself.
 
 The workflow runs a **cleanup job first** (purges expired lobby/setup
 entries), then the bot (`python -m src.main`). The update offset is
@@ -70,14 +72,18 @@ enforcement, clamping, auto-raised rounds, cancel, inactivity sweep).
 
 - **Chain stopped?** Manually trigger from the Actions UI: *Bot Runner*
   → **Run workflow**. The chain resumes automatically from that run's
-  completion.
+  completion. The hop lives in a separate *Bot Chain* workflow (GitHub
+  rejects a workflow that listens to itself); if *Bot Chain* shows a
+  failed run, read its log — it only skips a hop when a *Bot Runner*
+  run is already queued or in progress.
 - During each ~1–3 min restart gap Telegram keeps queuing updates; they
   are processed when the next run starts (offset persisted in Redis).
 
 ## Layout
 
 ```
-.github/workflows/bot-runner.yml  # self-trigger chain, manual dispatch (cleanup → bot)
+.github/workflows/bot-runner.yml  # bot jobs: cleanup → bot, manual dispatch
+.github/workflows/bot-chain.yml   # chain: listens to completed Bot Runner runs
 src/main.py                       # polling loop, recovery, sweeps, graceful shutdown
 src/config.py                     # env / .env settings (pydantic-settings)
 src/bot/dispatcher.py             # aiogram dispatcher wiring

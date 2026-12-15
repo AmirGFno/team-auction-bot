@@ -1,0 +1,55 @@
+# Bot Chain — second half of the self-trigger loop.
+#
+# GitHub rejects a workflow whose `on.workflow_run.workflows` contains
+# its own name ("Workflow 'Bot Runner' cannot listen to itself" — the
+# whole file is marked invalid, so even manual dispatch dies with
+# "startup_failure"). The listener therefore lives here, in a separate
+# workflow: when a "Bot Runner" run completes on main, this workflow
+# starts the next Bot Runner run via `gh workflow run`
+# (workflow_dispatch — GITHUB_TOKEN is documented to always create runs
+# for workflow_dispatch, since the 2022-09-08 changelog).
+#
+# Guard: if a Bot Runner run is already queued/in progress (e.g. a
+# manual dispatch cancelled an in-flight run), the hop is skipped —
+# that active run re-triggers the chain when IT completes. Without the
+# guard, each completion would dispatch a run that cancels the active
+# one, and the loop would cancel forever without ever running the bot.
+
+name: Bot Chain
+
+on:
+  workflow_run:
+    workflows: ["Bot Runner"]
+    types: [completed]
+    branches: [main]
+
+# `gh workflow run` hits the workflow-dispatch endpoint, which needs
+# actions: write for GITHUB_TOKEN.
+permissions:
+  contents: read
+  actions: write
+
+# Never drop a chain hop: queue instead of cancelling a pending requeue.
+concurrency:
+  group: bot-chain
+  cancel-in-progress: false
+
+jobs:
+  requeue:
+    name: Dispatch next Bot Runner run
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start the next Bot Runner run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          active=$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow bot-runner.yml --json status \
+            --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length')
+          if [ "$active" -gt 0 ]; then
+            echo "Bot Runner already active ($active) — skipping; it will re-trigger the chain on completion."
+            exit 0
+          fi
+          gh workflow run bot-runner.yml --repo "$GITHUB_REPOSITORY" --ref main
+          echo "Dispatched next Bot Runner run on main."
