@@ -51,7 +51,8 @@ dispatch, then dies with `startup_failure / workflow file issue`.
              └──────────────┬─────────────────┘│
                             │ completed         ▼
                             └──────────► gh workflow run bot-runner.yml
-                                         (workflow_dispatch, ~1–3 min gap)
+                                         with CHAIN_TOKEN (PAT),
+                                         ~1–3 min gap
                                          ──► next run: "Bot Runner" ──► …
 ```
 
@@ -59,10 +60,22 @@ dispatch, then dies with `startup_failure / workflow file issue`.
   or step timeout alike — makes **`Bot Chain` dispatch the next run**
   (~10–30 s for the check + dispatch, plus the ~1–3 min queue gap). The
   chain is self-perpetuating: **~5 h 40 m of bot uptime** (the
-  340-minute step cap), then the restart gap, repeating. `Bot Chain`
-  uses `gh workflow run` (`workflow_dispatch`) — GitHub documents that
-  dispatch events from `GITHUB_TOKEN` always create runs — and needs
-  `permissions: actions: write` for it.
+  340-minute step cap), then the restart gap, repeating.
+- **The dispatch uses the `CHAIN_TOKEN` secret (fine-grained PAT:
+  this repository, Actions: Read and write), never `github.token`.**
+  Two GitHub platform rules require it:
+  1. a run started by a `GITHUB_TOKEN` dispatch never fires
+     `workflow_run` listeners afterwards (recursion guard,
+     community discussion #48748) — the chain would dead-end after
+     exactly **one** hop;
+  2. `workflow_run` chains are capped at **three levels** — each
+     `dispatch` starts a fresh depth sequence, so a PAT-dispatched
+     loop never hits the cap.
+  The PAT is not the repository token, so its runs do trigger
+  listeners. `Bot Chain` fails loudly (annotation error) if the
+  secret is missing; a PAT expires after at most 1 year — renewing it
+  is the only periodic maintenance (a broken chain is recovered by
+  one manual dispatch after renewal).
 - **Active-run guard in `Bot Chain`**: if a `Bot Runner` run is already
   queued or in progress (e.g. a manual dispatch cancelled an in-flight
   run), the hop is skipped — that active run re-triggers the chain when
@@ -150,10 +163,14 @@ requirements.txt, .env.example, README.md
 | `DATABASE_URL`  | yes      | `postgresql+asyncpg://…`                 |
 | `ADMIN_IDS`     | no       | comma-separated Telegram user ids        |
 | `LOG_LEVEL`     | no       | default `INFO`                           |
-| `POLLING_TIMEOUT`| no      | getUpdates long-poll seconds, default 30 |
+| `POLLING_TIMEOUT`| no       | getUpdates long-poll seconds, default 30 |
 
 Secrets are `SecretStr` in code; logs never contain them. Local `.env`
 via `.env.example`.
+
+CI-only (never read by the app): **`CHAIN_TOKEN`** — repository secret
+holding the fine-grained PAT that `bot-chain.yml` uses to dispatch the
+next `Bot Runner` run (see §2). Not an application setting.
 
 ## 5. Persian UI constraints
 
