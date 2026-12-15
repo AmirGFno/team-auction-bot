@@ -1,0 +1,90 @@
+# Workflow name MUST stay "Bot Runner": the workflow triggers itself via
+# workflow_run.workflows: ["Bot Runner"] (self-trigger chain).
+#
+# Chain: every completed run of this workflow (on main) starts the next
+# one ~1–3 min later, giving ~5 h 40 m bot uptime per cycle (340-minute
+# step cap inside a 350-minute job cap, well under GitHub's 6-hour limit).
+# No schedule trigger on purpose: cron + cancel-in-progress raced the
+# chain. If the chain ever breaks, restart it manually via
+# workflow_dispatch (Actions UI → Bot Runner → Run workflow); see the
+# "Execution Architecture" section of docs/SPEC.md.
+#
+# The bot runs in long-polling mode (GitHub cannot receive inbound HTTP).
+# All durable state lives in Upstash Redis / PostgreSQL — each run is
+# stateless and resumes from the persisted update offset.
+
+name: Bot Runner
+
+on:
+  workflow_run:
+    workflows: ["Bot Runner"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One live run at a time; a newly triggered run cancels an in-flight one
+# (the bot shuts down gracefully on SIGINT and resumes from the Redis
+# offset on the next run). Safe without a schedule trigger: only
+# workflow_run (previous run already completed) and manual
+# workflow_dispatch can trigger, both intentional.
+concurrency:
+  group: bot-runner
+  cancel-in-progress: true
+
+jobs:
+  # Runs before the bot: purges expired lobby/setup entries so a fresh
+  # process never loads stale deadlines. The bot must run even if this
+  # fails — continue-on-error makes the job count as success for `needs`.
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Remove expired lobby/setup entries
+        run: python scripts/cleanup.py
+        env:
+          PYTHONUNBUFFERED: "1"
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          LOG_LEVEL: ${{ secrets.LOG_LEVEL || 'INFO' }}
+
+  bot:
+    needs: cleanup
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run bot (long polling)
+        # 10-minute buffer under the 350-minute job cap: the step is
+        # killed first, the job still has time to tear down cleanly and
+        # report, and the workflow_run chain re-triggers within ~1–3 min.
+        timeout-minutes: 340
+        run: python -m src.main
+        env:
+          PYTHONUNBUFFERED: "1"
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          LOG_LEVEL: ${{ secrets.LOG_LEVEL || 'INFO' }}
