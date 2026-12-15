@@ -1,90 +1,91 @@
-# Workflow name MUST stay "Bot Runner": the workflow triggers itself via
-# workflow_run.workflows: ["Bot Runner"] (self-trigger chain).
+# Bot Runner — main self-triggering bot loop.
 #
-# Chain: every completed run of this workflow (on main) starts the next
-# one ~1–3 min later, giving ~5 h 40 m bot uptime per cycle (340-minute
-# step cap inside a 350-minute job cap, well under GitHub's 6-hour limit).
-# No schedule trigger on purpose: cron + cancel-in-progress raced the
-# chain. If the chain ever breaks, restart it manually via
-# workflow_dispatch (Actions UI → Bot Runner → Run workflow); see the
-# "Execution Architecture" section of docs/SPEC.md.
+# Trigger chain (two files, because GitHub rejects self-listening):
+#   GitHub does NOT allow a workflow to list its own name in
+#   `on.workflow_run.workflows` — the whole file is rejected as invalid
+#   ("cannot listen to itself"). So THIS file holds the bot jobs and is
+#   started via `workflow_dispatch`, while the companion workflow
+#   `.github/workflows/bot-chain.yml` ("Bot Chain") listens for its
+#   completed runs and dispatches the next one.
 #
-# The bot runs in long-polling mode (GitHub cannot receive inbound HTTP).
-# All durable state lives in Upstash Redis / PostgreSQL — each run is
-# stateless and resumes from the persisted update offset.
+# Chain per completed run: ~10-30 s (Bot Chain check + dispatch) plus
+# the 1-3 min queue gap — well inside the 24-hour minimum interval
+# between two workflow_run triggers, so no throttling.
+#
+# Runner: GitHub-hosted `ubuntu-latest`, NOT an AWS self-hosted runner.
+# Per-cycle budget: cleanup (≤10 min) + bot (≤350 min) < 6 h. A hung
+# bot step is killed at 340 min and the chain still continues.
+#
+# The bot runs in long-polling mode (GitHub cannot receive inbound
+# HTTP). All durable state lives in Upstash Redis / PostgreSQL — each
+# run is stateless and resumes from the persisted update offset.
 
 name: Bot Runner
 
 on:
-  workflow_run:
-    workflows: ["Bot Runner"]
-    types: [completed]
-    branches: [main]
+  # Manual start (and the hop used by Bot Chain): README documents the
+  # button; `gh workflow run` hits the same event. GITHUB_TOKEN is
+  # allowed to dispatch — workflow_dispatch always creates a run.
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-# One live run at a time; a newly triggered run cancels an in-flight one
-# (the bot shuts down gracefully on SIGINT and resumes from the Redis
-# offset on the next run). Safe without a schedule trigger: only
-# workflow_run (previous run already completed) and manual
-# workflow_dispatch can trigger, both intentional.
+# One cycle at a time, newest wins: a re-trigger or a manual dispatch
+# mid-cycle cancels the old run instead of doubling the bot. The bot
+# shuts down gracefully on SIGINT and the next run resumes from the
+# Redis offset.
 concurrency:
   group: bot-runner
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
-  # Runs before the bot: purges expired lobby/setup entries so a fresh
-  # process never loads stale deadlines. The bot must run even if this
-  # fails — continue-on-error makes the job count as success for `needs`.
   cleanup:
+    name: Redis cleanup
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Remove expired lobby/setup entries
-        run: python scripts/cleanup.py
+      - name: Run cleanup script
         env:
-          PYTHONUNBUFFERED: "1"
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
-          LOG_LEVEL: ${{ secrets.LOG_LEVEL || 'INFO' }}
+        run: python scripts/cleanup.py
 
+  # `continue-on-error: true` keeps the chain alive when cleanup fails
+  # (job counts as successful for `needs` dependents).
   bot:
+    name: Run bot
     needs: cleanup
-    permissions:
-      contents: read
-      actions: read
+    continue-on-error: true
+    # Runner timeout 350 min — below the 6 h runner limit, and if the
+    # runner dies the workflow_run trigger on completion still fires.
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    # Defense in depth: also cap the step itself.
+    permissions:
+      contents: read
+      actions: read # polling uses the REST API with GITHUB_TOKEN
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Run bot (long polling)
-        # 10-minute buffer under the 350-minute job cap: the step is
-        # killed first, the job still has time to tear down cleanly and
-        # report, and the workflow_run chain re-triggers within ~1–3 min.
-        timeout-minutes: 340
-        run: python -m src.main
+      - name: Run bot
         env:
-          PYTHONUNBUFFERED: "1"
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           REDIS_URL: ${{ secrets.REDIS_URL }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
-          LOG_LEVEL: ${{ secrets.LOG_LEVEL || 'INFO' }}
+        timeout-minutes: 340
+        run: python -m src.main

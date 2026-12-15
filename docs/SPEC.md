@@ -24,34 +24,50 @@ Hard principles:
 
 ## 2. Execution Architecture
 
-Workflow: `.github/workflows/bot-runner.yml`. Its **name must stay
-`Bot Runner`** — the self-trigger contract matches on that exact name.
+Two workflow files, because GitHub **rejects a workflow that listens to
+itself**: a `on.workflow_run.workflows` entry naming the workflow's own
+name fails validation with *"Workflow 'Bot Runner' cannot listen to
+itself"* and marks the **whole file invalid** — every event, even manual
+dispatch, then dies with `startup_failure / workflow file issue`.
+
+- `.github/workflows/bot-runner.yml` — name **`Bot Runner`** (the
+  contract name; `bot-chain.yml` matches on it), holds the bot jobs.
+- `.github/workflows/bot-chain.yml` — name `Bot Chain`, listens for
+  completed `Bot Runner` runs and dispatches the next run.
 
 ### Self-trigger chain
 
 ```text
  manual start
- workflow_dispatch ──┐
-                      ▼
-             ┌───────────────────────────────────────────────────┐
-             │  run: "Bot Runner"                                │
-             │  job cleanup (continue-on-error) ──► job bot      │
-             │  step "Run bot": timeout-minutes: 340             │
-             │  job cap: timeout-minutes: 350 (< 6 h GitHub)     │
-             └────────────────────────┬──────────────────────────┘
-                                      │ workflow_run:
-                                      │   workflows: ["Bot Runner"]
-                                      │   types: [completed]
-                                      │   branches: [main]
-                                      │   gap: ~1–3 min
-                                      ▼
-                             next run: "Bot Runner" ──► …
+ workflow_dispatch ──┐          bot-chain.yml ("Bot Chain")
+                     │          on: workflow_run → ["Bot Runner"]
+                     ▼                          │ completed, main
+             ┌────────────────────────────────┐│
+             │  run: "Bot Runner"             ││ guard: skip if a
+             │  job cleanup (continue-on-error)││ run is already
+             │    ──► job bot                 ││ queued/in progress
+             │  step "Run bot": timeout 340   ││
+             │  job cap: timeout 350 (< 6 h)  ││
+             └──────────────┬─────────────────┘│
+                            │ completed         ▼
+                            └──────────► gh workflow run bot-runner.yml
+                                         (workflow_dispatch, ~1–3 min gap)
+                                         ──► next run: "Bot Runner" ──► …
 ```
 
 - Every **completed** run of `Bot Runner` on `main` — success, failure,
-  or step timeout alike — starts the next run **~1–3 min later**. The
+  or step timeout alike — makes **`Bot Chain` dispatch the next run**
+  (~10–30 s for the check + dispatch, plus the ~1–3 min queue gap). The
   chain is self-perpetuating: **~5 h 40 m of bot uptime** (the
-  340-minute step cap), then the 1–3-minute restart gap, repeating.
+  340-minute step cap), then the restart gap, repeating. `Bot Chain`
+  uses `gh workflow run` (`workflow_dispatch`) — GitHub documents that
+  dispatch events from `GITHUB_TOKEN` always create runs — and needs
+  `permissions: actions: write` for it.
+- **Active-run guard in `Bot Chain`**: if a `Bot Runner` run is already
+  queued or in progress (e.g. a manual dispatch cancelled an in-flight
+  run), the hop is skipped — that active run re-triggers the chain when
+  *it* completes. Without the guard, each completion would dispatch a
+  run that cancels the active one, looping cancellations forever.
 - **During this gap, Telegram queues updates.** Auction timers are unix
   timestamps in Redis; expired auctions are resolved on next startup
   (that resolution lands with Phase 4 — see the warning below).
@@ -59,19 +75,19 @@ Workflow: `.github/workflows/bot-runner.yml`. Its **name must stay
   cancel a healthy running bot (`cancel-in-progress: true`) and race
   chain-triggered runs — ~1–3 min of needless downtime every 12 h on a
   healthy chain. The `workflow_run` chain is reliable enough on its own.
-- `workflow_dispatch` — manual start; used for the **first** run after
-  adding secrets (see README). **If the chain breaks** (e.g. the
-  workflow file was edited in a way that stops the self-trigger),
-  trigger once manually from the Actions UI → *Bot Runner* → **Run
-  workflow** — the chain resumes automatically from that run's
-  completion.
+- `workflow_dispatch` on `Bot Runner` — manual start (README button:
+  Actions → Bot Runner → Run workflow); the first run after adding
+  secrets, and the chain-recovery fallback. `Bot Chain` hits the same
+  event for every hop. **If the chain breaks** (e.g. `Bot Chain` was
+  disabled or failed), trigger once manually — the chain resumes
+  automatically from that run's completion.
 - `concurrency: { group: bot-runner, cancel-in-progress: true }` — one
-  live run at a time; a **newly** triggered run (only `workflow_run`
-  after a completed run, or a manual dispatch) never interrupts a
-  healthy chain by surprise. The bot exits gracefully on SIGINT if a
-  dispatch does cancel it, and the next run resumes from the Redis
-  offset. Chain-triggered runs never overlap: each starts only after
-  the previous one completed.
+  live run at a time; a **newly** triggered run (a `Bot Chain` dispatch
+  after a completed run — guarded so it never fires while a run is
+  active — or a manual dispatch) never interrupts a healthy chain by
+  surprise. The bot exits gracefully on SIGINT if a dispatch does cancel
+  it, and the next run resumes from the Redis offset. Chain-triggered
+  runs never overlap: each starts only after the previous one completed.
 - Timeouts: the bot **step** has `timeout-minutes: 340` — a 10-minute
   buffer under the **job** cap of `timeout-minutes: 350` (itself under
   GitHub's 6-hour job limit). The step is killed first, leaving the job
