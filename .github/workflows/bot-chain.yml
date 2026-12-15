@@ -1,13 +1,22 @@
 # Bot Chain — second half of the self-trigger loop.
 #
-# GitHub rejects a workflow whose `on.workflow_run.workflows` contains
-# its own name ("Workflow 'Bot Runner' cannot listen to itself" — the
-# whole file is marked invalid, so even manual dispatch dies with
-# "startup_failure"). The listener therefore lives here, in a separate
-# workflow: when a "Bot Runner" run completes on main, this workflow
-# starts the next Bot Runner run via `gh workflow run`
-# (workflow_dispatch — GITHUB_TOKEN is documented to always create runs
-# for workflow_dispatch, since the 2022-09-08 changelog).
+# Two GitHub platform rules shape this file:
+#
+# 1. GitHub rejects a workflow whose `on.workflow_run.workflows`
+#    contains its own name ("Workflow 'Bot Runner' cannot listen to
+#    itself" — the whole file is marked invalid), so the listener lives
+#    here, in a separate workflow: when a "Bot Runner" run completes on
+#    main, this workflow starts the next one via `gh workflow run`
+#    (workflow_dispatch).
+#
+# 2. The dispatch MUST use the CHAIN_TOKEN secret (a fine-grained PAT),
+#    never `github.token`: a run started by a GITHUB_TOKEN dispatch
+#    never fires workflow_run listeners afterwards (GitHub's recursion
+#    guard — community discussion #48748), which dead-ends the chain
+#    after exactly one hop. A PAT is not the repository token, so its
+#    runs DO trigger listeners — and each dispatch starts a fresh
+#    workflow_run depth sequence (GitHub caps workflow_run chains at
+#    three levels; dispatch resets the count).
 #
 # Guard: if a Bot Runner run is already queued/in progress (e.g. a
 # manual dispatch cancelled an in-flight run), the hop is skipped —
@@ -23,11 +32,10 @@ on:
     types: [completed]
     branches: [main]
 
-# `gh workflow run` hits the workflow-dispatch endpoint, which needs
-# actions: write for GITHUB_TOKEN.
+# The dispatch uses CHAIN_TOKEN (PAT), not this job's GITHUB_TOKEN;
+# the default read permissions below are enough for gh's fallbacks.
 permissions:
   contents: read
-  actions: write
 
 # Never drop a chain hop: queue instead of cancelling a pending requeue.
 concurrency:
@@ -42,8 +50,12 @@ jobs:
     steps:
       - name: Start the next Bot Runner run
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.CHAIN_TOKEN }}
         run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::CHAIN_TOKEN secret is not set — add a fine-grained PAT (this repository, Actions: Read and write) as the CHAIN_TOKEN repository secret."
+            exit 1
+          fi
           active=$(gh run list --repo "$GITHUB_REPOSITORY" \
             --workflow bot-runner.yml --json status \
             --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length')

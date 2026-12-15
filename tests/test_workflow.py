@@ -1,17 +1,23 @@
 """The workflow contract: no cron, chain via a separate listener file.
 
-Regression guard for a real defect: GitHub rejects a workflow whose
-`on.workflow_run.workflows` contains its own name ("Workflow 'Bot
-Runner' cannot listen to itself") and marks the WHOLE file invalid —
-every event, including manual dispatch, then dies with
-"startup_failure / workflow file issue". The chain therefore lives in
-two files: bot-runner.yml (the bot) and bot-chain.yml (the listener).
+Regression guards for two real defects:
+1. GitHub rejects a workflow whose `on.workflow_run.workflows`
+   contains its own name ("Workflow 'Bot Runner' cannot listen to
+   itself") and marks the WHOLE file invalid — every event, including
+   manual dispatch, then dies with "startup_failure / workflow file
+   issue". The chain therefore lives in two files: bot-runner.yml
+   (the bot) and bot-chain.yml (the listener).
+2. A run started by a GITHUB_TOKEN dispatch never fires workflow_run
+   listeners afterwards (recursion guard), so Bot Chain must dispatch
+   with the CHAIN_TOKEN PAT secret — otherwise the chain dies after
+   one hop.
 
 The YAML key `on:` parses as boolean True in PyYAML — normalize it.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -68,10 +74,16 @@ def test_bot_chain_listens_to_bot_runner() -> None:
     assert "schedule" not in triggers
 
 
-def test_bot_chain_dispatches_next_run_with_gh() -> None:
-    """The chain job must start Bot Runner and never drop a hop."""
+def test_bot_chain_dispatches_next_run_with_pat() -> None:
+    """The chain job must start Bot Runner with the CHAIN_TOKEN PAT.
+
+    `github.token` is banned here: a run started by a GITHUB_TOKEN
+    dispatch never fires workflow_run listeners afterwards (GitHub's
+    recursion guard), dead-ending the chain after one hop — the defect
+    this test locks out.
+    """
     chain = _load(CHAIN_PATH)
-    assert chain["permissions"]["actions"] == "write"
+    assert "actions" not in chain["permissions"]  # PAT does the work
     assert chain["concurrency"]["group"] == "bot-chain"
     assert chain["concurrency"]["cancel-in-progress"] is False
     steps = chain["jobs"]["requeue"]["steps"]
@@ -79,6 +91,32 @@ def test_bot_chain_dispatches_next_run_with_gh() -> None:
     assert any("gh workflow run bot-runner.yml" in r for r in run_steps)
     # The active-run guard prevents dispatch-cancels-dispatch loops.
     assert any("in_progress" in r and "queued" in r for r in run_steps)
+    env_text = json.dumps([s.get("env", {}) for s in steps])
+    assert "CHAIN_TOKEN" in env_text
+    assert "github.token" not in env_text
+
+
+def test_cleanup_never_blocks_bot() -> None:
+    """cleanup: continue-on-error (SPEC §2) + the env Settings requires.
+
+    Regression: cleanup only received REDIS_URL, but pydantic Settings
+    validates bot_token/redis_url/database_url together — the ValidationError
+    failed cleanup and, without continue-on-error on cleanup, the bot
+    job was skipped entirely.
+    """
+    wf = _load(WORKFLOW_PATH)
+    cleanup = wf["jobs"]["cleanup"]
+    assert cleanup["continue-on-error"] is True
+    bot = wf["jobs"]["bot"]
+    assert bot["needs"] == "cleanup"
+    assert "continue-on-error" not in bot  # run conclusion must show bot failures
+    run_step = next(
+        s
+        for s in cleanup["steps"]
+        if str(s.get("run", "")).startswith("python scripts/cleanup.py")
+    )
+    env = run_step["env"]
+    assert set(env) == {"BOT_TOKEN", "REDIS_URL", "DATABASE_URL"}
 
 
 def test_concurrency_cancels_in_progress() -> None:

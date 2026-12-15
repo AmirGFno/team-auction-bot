@@ -22,14 +22,20 @@ webhook); all durable state lives in **Redis** (Upstash) and
    (`DATABASE_URL`).
 4. **Add GitHub Secrets** — in the repo: *Settings → Secrets and
    variables → Actions*, add `BOT_TOKEN`, `REDIS_URL`, `DATABASE_URL`
-   (optional: `ADMIN_IDS` comma-separated, `LOG_LEVEL`).
+   (optional: `ADMIN_IDS` comma-separated, `LOG_LEVEL`), and
+   **`CHAIN_TOKEN`**: a fine-grained PAT — *Settings → Developer
+   settings → Fine-grained tokens → Generate new token* — scoped to
+   **only this repository** with permission **Actions: Read and
+   write** (the chain uses it instead of `GITHUB_TOKEN`, which GitHub
+   otherwise uses to silence the next hop; PATs expire after at most
+   1 year — renew it and the chain recovers with one manual run).
 5. **Run** — push to `main`, open the **Actions** tab, enable the
    *Bot Runner* and *Bot Chain* workflows, then trigger *Bot Runner*
    **once manually** via **Run workflow** (`workflow_dispatch`). From
    then on every run is **automatic**: *Bot Chain* dispatches the next
    run about 1–3 min after each completed run (~5 h 40 m of bot uptime
-   per cycle). Two files, because GitHub forbids a workflow from
-   listening to itself.
+   per cycle), using the `CHAIN_TOKEN` PAT. Two files, because GitHub
+   forbids a workflow from listening to itself.
 
 The workflow runs a **cleanup job first** (purges expired lobby/setup
 entries), then the bot (`python -m src.main`). The update offset is
@@ -74,8 +80,10 @@ enforcement, clamping, auto-raised rounds, cancel, inactivity sweep).
   → **Run workflow**. The chain resumes automatically from that run's
   completion. The hop lives in a separate *Bot Chain* workflow (GitHub
   rejects a workflow that listens to itself); if *Bot Chain* shows a
-  failed run, read its log — it only skips a hop when a *Bot Runner*
-  run is already queued or in progress.
+  failed run, read its log — a `CHAIN_TOKEN secret is not set` error
+  means the PAT secret is missing/expired (renew it), and it only
+  skips a hop when a *Bot Runner* run is already queued or in
+  progress.
 - During each ~1–3 min restart gap Telegram keeps queuing updates; they
   are processed when the next run starts (offset persisted in Redis).
 
