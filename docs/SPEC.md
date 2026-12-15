@@ -30,9 +30,9 @@ Workflow: `.github/workflows/bot-runner.yml`. Its **name must stay
 ### Self-trigger chain
 
 ```text
- manual start                       fallback safety net
- workflow_dispatch ──┐              schedule 0 */12 * * * ──┐
-                      ▼                                     ▼
+ manual start
+ workflow_dispatch ──┐
+                      ▼
              ┌───────────────────────────────────────────────────┐
              │  run: "Bot Runner"                                │
              │  job cleanup (continue-on-error) ──► job bot      │
@@ -43,27 +43,35 @@ Workflow: `.github/workflows/bot-runner.yml`. Its **name must stay
                                       │   workflows: ["Bot Runner"]
                                       │   types: [completed]
                                       │   branches: [main]
-                                      │   gap: ~30–60 s
+                                      │   gap: ~1–3 min
                                       ▼
                              next run: "Bot Runner" ──► …
 ```
 
 - Every **completed** run of `Bot Runner` on `main` — success, failure,
-  or step timeout alike — starts the next run **~30–60 s later**. The
+  or step timeout alike — starts the next run **~1–3 min later**. The
   chain is self-perpetuating: **~5 h 40 m of bot uptime** (the
-  340-minute step cap), then the ~30-60-second restart gap, repeating.
-- **Fallback cron** `0 */12 * * *` (every 12 h): a low-frequency safety
-  net for when the chain stops firing — e.g. `workflow_run` only
-  triggers once the workflow file exists on the default branch, or the
-  chain was disabled by hand. A fallback run re-enters the normal chain
-  on its own completion.
+  340-minute step cap), then the 1–3-minute restart gap, repeating.
+- **During this gap, Telegram queues updates.** Auction timers are unix
+  timestamps in Redis; expired auctions are resolved on next startup
+  (that resolution lands with Phase 4 — see the warning below).
+- **No `schedule` trigger, on purpose.** A cron firing mid-cycle would
+  cancel a healthy running bot (`cancel-in-progress: true`) and race
+  chain-triggered runs — ~1–3 min of needless downtime every 12 h on a
+  healthy chain. The `workflow_run` chain is reliable enough on its own.
 - `workflow_dispatch` — manual start; used for the **first** run after
-  adding secrets (see README), and available any time for a restart.
+  adding secrets (see README). **If the chain breaks** (e.g. the
+  workflow file was edited in a way that stops the self-trigger),
+  trigger once manually from the Actions UI → *Bot Runner* → **Run
+  workflow** — the chain resumes automatically from that run's
+  completion.
 - `concurrency: { group: bot-runner, cancel-in-progress: true }` — one
-  live run at a time; a **newly** triggered run (manual or fallback)
-  cancels an in-flight one. The bot exits gracefully on SIGINT and the
-  next run resumes from the Redis offset. Chain-triggered runs never
-  overlap: each starts only after the previous one completed.
+  live run at a time; a **newly** triggered run (only `workflow_run`
+  after a completed run, or a manual dispatch) never interrupts a
+  healthy chain by surprise. The bot exits gracefully on SIGINT if a
+  dispatch does cancel it, and the next run resumes from the Redis
+  offset. Chain-triggered runs never overlap: each starts only after
+  the previous one completed.
 - Timeouts: the bot **step** has `timeout-minutes: 340` — a 10-minute
   buffer under the **job** cap of `timeout-minutes: 350` (itself under
   GitHub's 6-hour job limit). The step is killed first, leaving the job
@@ -97,7 +105,7 @@ Stateless-run guarantees:
 ## 3. Repository layout
 
 ```
-.github/workflows/bot-runner.yml   # self-trigger chain + fallback cron (cleanup → bot)
+.github/workflows/bot-runner.yml   # self-trigger chain, manual dispatch (cleanup → bot)
 docs/SPEC.md                      # this file
 docs/GAMEPLAY.md                  # scoring formulas (TBD sections marked)
 docs/MESSAGES.md                  # all Persian strings, single source of truth

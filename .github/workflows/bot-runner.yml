@@ -2,10 +2,12 @@
 # workflow_run.workflows: ["Bot Runner"] (self-trigger chain).
 #
 # Chain: every completed run of this workflow (on main) starts the next
-# one ~30–60 s later, giving ~5 h 40 m bot uptime per cycle (340-minute
+# one ~1–3 min later, giving ~5 h 40 m bot uptime per cycle (340-minute
 # step cap inside a 350-minute job cap, well under GitHub's 6-hour limit).
-# The 12-hour cron is a fallback in case the chain breaks; see the
-# "Execution Architecture" section of docs/SPEC.md for the diagram.
+# No schedule trigger on purpose: cron + cancel-in-progress raced the
+# chain. If the chain ever breaks, restart it manually via
+# workflow_dispatch (Actions UI → Bot Runner → Run workflow); see the
+# "Execution Architecture" section of docs/SPEC.md.
 #
 # The bot runs in long-polling mode (GitHub cannot receive inbound HTTP).
 # All durable state lives in Upstash Redis / PostgreSQL — each run is
@@ -19,17 +21,15 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
-  schedule:
-    # Fallback only: restarts the chain at most twice a day if the
-    # workflow_run self-trigger ever stops firing.
-    - cron: "0 */12 * * *"
 
 permissions:
   contents: read
 
 # One live run at a time; a newly triggered run cancels an in-flight one
 # (the bot shuts down gracefully on SIGINT and resumes from the Redis
-# offset on the next run).
+# offset on the next run). Safe without a schedule trigger: only
+# workflow_run (previous run already completed) and manual
+# workflow_dispatch can trigger, both intentional.
 concurrency:
   group: bot-runner
   cancel-in-progress: true
@@ -78,7 +78,7 @@ jobs:
       - name: Run bot (long polling)
         # 10-minute buffer under the 350-minute job cap: the step is
         # killed first, the job still has time to tear down cleanly and
-        # report, and the workflow_run chain re-triggers immediately.
+        # report, and the workflow_run chain re-triggers within ~1–3 min.
         timeout-minutes: 340
         run: python -m src.main
         env:

@@ -39,6 +39,19 @@ def test_workflow_run_trigger_on_bot_runner(workflow: dict):
     assert workflow["name"] == "Bot Runner"
 
 
+def test_no_schedule_trigger(workflow: dict):
+    """A schedule trigger combined with cancel-in-progress: true would
+    cancel a healthy in-flight bot every 12 h and race the chain — the
+    self-trigger chain plus manual workflow_dispatch are the only
+    allowed triggers besides workflow_run."""
+    triggers = _triggers(workflow)
+    assert "schedule" not in triggers, (
+        "schedule trigger must stay removed: it cancels running bots "
+        "mid-cycle and races workflow_run-triggered runs"
+    )
+    assert set(triggers) == {"workflow_run", "workflow_dispatch"}
+
+
 def test_concurrency_cancels_in_progress(workflow: dict):
     concurrency = workflow["concurrency"]
     assert concurrency["group"] == "bot-runner"

@@ -27,8 +27,7 @@ webhook); all durable state lives in **Redis** (Upstash) and
    *Bot Runner* workflow, then trigger it **once manually** via
    **Run workflow** (`workflow_dispatch`). From then on every run is
    **automatic**: each completed run re-triggers the next one about
-   30–60 s later (~5 h 40 m of bot uptime per cycle), with a fallback
-   cron every 12 h in case the chain ever breaks.
+   1–3 min later (~5 h 40 m of bot uptime per cycle).
 
 The workflow runs a **cleanup job first** (purges expired lobby/setup
 entries), then the bot (`python -m src.main`). The update offset is
@@ -65,10 +64,18 @@ Covers: config parsing, Redis offset persistence & idempotency ledger
 scan, cleanup of expired entries, dispatcher wiring, and a full
 boot → poll → SIGTERM shutdown smoke test.
 
+## Troubleshooting
+
+- **Chain stopped?** Manually trigger from the Actions UI: *Bot Runner*
+  → **Run workflow**. The chain resumes automatically from that run's
+  completion.
+- During each ~1–3 min restart gap Telegram keeps queuing updates; they
+  are processed when the next run starts (offset persisted in Redis).
+
 ## Layout
 
 ```
-.github/workflows/bot-runner.yml  # self-trigger chain + fallback cron (cleanup → bot)
+.github/workflows/bot-runner.yml  # self-trigger chain, manual dispatch (cleanup → bot)
 src/main.py                       # polling loop, recovery, graceful shutdown
 src/config.py                     # env / .env settings (pydantic-settings)
 src/bot/dispatcher.py             # aiogram dispatcher & handlers
