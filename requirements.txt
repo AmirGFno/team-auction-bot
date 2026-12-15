@@ -1,0 +1,8 @@
+# aiogram >= 3.33 fails to import on Python 3.11 (pydantic FailFast metadata
+# inside a typing.Union is unhashable there) — keep <3.33 until fixed upstream.
+aiogram>=3.7,<3.33
+redis>=5.0,<6
+SQLAlchemy[asyncio]>=2.0,<3
+asyncpg>=0.29,<1
+pydantic>=2.6,<3
+pydantic-settings>=2.2,<3

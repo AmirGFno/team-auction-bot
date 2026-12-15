@@ -1,0 +1,69 @@
+name: Auction Bot Runner
+
+# The bot runs as a long-polling process on GitHub Actions (GitHub cannot
+# receive inbound HTTP, so no webhook mode). All durable state lives in
+# Upstash Redis / PostgreSQL — each run is stateless and resumes from the
+# persisted update offset.
+#
+# Schedule note: GitHub cron cannot express exactly 5h50m. Every 6 hours at
+# :10 leaves a 10-minute gap after the 350-minute timeout, so a run is
+# always ~5h50m long and never reaches GitHub's 6-hour job limit.
+
+on:
+  schedule:
+    - cron: "10 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One bot run at a time; queued runs wait instead of cancelling the live one.
+concurrency:
+  group: bot-runner
+  cancel-in-progress: false
+
+jobs:
+  # Separate job that runs before the bot: purges expired lobby/setup
+  # entries so a fresh process never loads stale deadlines.
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Remove expired lobby/setup entries
+        run: python scripts/cleanup.py
+        env:
+          PYTHONUNBUFFERED: "1"
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          LOG_LEVEL: ${{ secrets.LOG_LEVEL || 'INFO' }}
+
+  bot:
+    needs: cleanup
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run bot (long polling)
+        run: python -m src.main
+        env:
+          PYTHONUNBUFFERED: "1"
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          LOG_LEVEL: ${{ secrets.LOG_LEVEL || 'INFO' }}

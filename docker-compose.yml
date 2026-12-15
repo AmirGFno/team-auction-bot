@@ -1,0 +1,45 @@
+# Local development stack: bot + Redis + PostgreSQL.
+# Production runs on GitHub Actions against Upstash/Supabase/Neon instead.
+#
+#   cp .env.example .env   # then point REDIS_URL/DATABASE_URL at these services:
+#   REDIS_URL=redis://redis:6379/0
+#   DATABASE_URL=postgresql+asyncpg://auction:auction@postgres:5432/auction
+#   docker compose up --build
+
+services:
+  bot:
+    build: .
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+asyncpg://auction:auction@postgres:5432/auction
+    depends_on:
+      redis:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: auction
+      POSTGRES_PASSWORD: auction
+      POSTGRES_DB: auction
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auction -d auction"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
